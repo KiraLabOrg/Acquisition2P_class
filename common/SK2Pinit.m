@@ -41,11 +41,15 @@ if isempty(obj.acqName)
     end
 end
 
-ind = strfind(obj.defaultDir,'Imaging');
-ind = ind+3;
-obj.initials = obj.defaultDir(ind+8:ind+9);
-obj.mouseNum = str2double(obj.defaultDir(ind+10:ind+12));
-obj.recDate = obj.defaultDir(ind+14:ind+19);
+tokens = regexp(obj.defaultDir, '([A-Za-z]+)0*(\d+)[\\/](\d{6})[\\/]?$', 'tokens', 'once');
+
+if isempty(tokens)
+    error('Could not extract initials, mouse number, and recording date from obj.defaultDir.');
+end
+
+obj.initials = tokens{1};
+obj.mouseNum = str2double(tokens{2});
+obj.recDate  = str2double(tokens{3});
 
 %Attempt to add each selected movie to acquisition in order
 for nMov = 1:length(movNames)
