@@ -1,11 +1,15 @@
 function runMotionCorrectionLocal
 
-    root = 'Z:\HarveyLab\Tier1\Shin\ShinDataAll\ImagingNew\BatchAcqObj';
+    root = '\\psy-chaos\kiralab\Lab\Imaging\BatchAcqObj\';
     
-    mouse_set = [111];
-    date_set = [240709];
-    acq_set = {{'FOV4_00001','FOV4_00002','FOV5_00001'}};
-    initials = 'SK';
+    mouse_set = [33];
+    date_set = [260710];
+    acq_set = {{'FOV1_00001'}};
+
+    % mouse_set = [111];
+    % date_set = [240709];
+    % acq_set = {{'FOV4_00001','FOV4_00002','FOV5_00001'}};
+    initials = 'KL';
     k = 1;
     for mi = 1:length(mouse_set)
         mouse_num = mouse_set(mi);
@@ -14,8 +18,8 @@ function runMotionCorrectionLocal
             n_fov = length(acq_set{di});
             for fi = 1:n_fov
                 acq_name = acq_set{di}{fi};
-                AcqName{k} = sprintf('%s%d_%d_%s',initials,mouse_num,date_num,acq_name);
-                createAcq(mouse_num,date_num,'FOV_name',acq_name);
+                AcqName{k} = sprintf('%s%03d_%d_%s',initials,mouse_num,date_num,acq_name);
+                createAcq(mouse_num,date_num,'','','FOV_name',acq_name);
                 k = k+1;
             end
         end
@@ -31,7 +35,7 @@ function runMotionCorrectionLocal
     if isempty(p)
         parpool(n_job);
     end
-    parfor i = 1:length(AcqName)
+    for i = 1:length(AcqName)
         FOV_motion_correct(root,AcqName{i})
     end
 
