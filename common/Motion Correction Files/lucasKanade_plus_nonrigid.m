@@ -12,7 +12,7 @@ switch opMode
         refCh = obj.motionRefChannel;
         refMov = obj.motionRefMovNum;
         for iSl = 1:nSlice
-            [h, w, z] = size(double(movStruct.slice(iSl).channel(refCh).mov));
+            [h, w, z] = size(movStruct.slice(iSl).channel(refCh).mov);
             movTemp = movStruct.slice(iSl).channel(refCh).mov;
             
             % Perform whole-frame translation correction (this is fast and
@@ -97,9 +97,9 @@ switch opMode
                 moving(1:margin, :) = moving((1:margin)+margin, :);
                 moving(h-(1:margin)+1, :) = moving(h-(1:margin)+1-margin, :);
                 moving(:,1:margin) = moving(:,(1:margin)+margin); % Re-do first to cover the last corner.
-                D_nonrigid_global = imregdemons(moving, fixed, 'AccumulatedFieldSmoothing', 5);
-                % D_nonrigid_global = imregdemons(moving, fixed, 'AccumulatedFieldSmoothing', 5, ...
-                %     'DisplayWaitbar', false);
+                D_nonrigid_global = imregdemons(moving, fixed, ...
+                    'AccumulatedFieldSmoothing', 5, ...
+                    'DisplayWaitbar', false);
             end
             
             % Convert affine transformation matrix into displacement
@@ -140,24 +140,47 @@ switch opMode
     case 'apply'
         for iSl = 1:nSlice
             [h, w, z] = size(movStruct.slice(iSl).channel(1).mov);
-            
-            % Get full displacement fields:
-            % D is a stack of displacement fields of size h * w * 2 * nFrames:
-            D = obj.shifts(movNum).slice(iSl).D();
             [xGrid, yGrid] = meshgrid((1:w)-0.5-w/2, (1:h)-0.5-h/2);
 
-            for iCh = 1:nChannel
-                % This for-loop is faster than using interpn without a
-                % loop, both on the CPU and the GPU. Re-evaluate this if we
-                % have a GPU that can fit an entire movie into RAM.
-                for f = 1:z
+            % New shift functions accept a frame index and create only one
+            % h-by-w-by-2 displacement field at a time. This substantially
+            % reduces RAM use when several files are processed in parallel.
+            % Shift functions stored by older versions accepted no inputs,
+            % so retain a compatibility path for existing acquisition files.
+            dispFieldSource = obj.shifts(movNum).slice(iSl).D;
+            useIndexedDispField = isa(dispFieldSource, 'function_handle') && ...
+                nargin(dispFieldSource) ~= 0;
+
+            if useIndexedDispField
+                Dall = [];
+            elseif isa(dispFieldSource, 'function_handle')
+                Dall = dispFieldSource();
+            else
+                Dall = dispFieldSource;
+            end
+
+            % Calculate each displacement field once, then apply it to all
+            % channels before moving to the next frame.
+            for f = 1:z
+                if useIndexedDispField
+                    Dframe = dispFieldSource(f);
+                else
+                    Dframe = Dall(:,:,:,f);
+                end
+
+                for iCh = 1:nChannel
                     movStruct.slice(iSl).channel(iCh).mov(:,:,f) = ...
                         interp2(xGrid, yGrid, ...
                             movStruct.slice(iSl).channel(iCh).mov(:,:,f), ...
-                            xGrid + D(:,:,1,f), ...
-                            yGrid + D(:,:,2,f), ...
+                            xGrid + Dframe(:,:,1), ...
+                            yGrid + Dframe(:,:,2), ...
                             'bicubic', nan);
                 end
+            end
+
+            clear Dall Dframe
+
+            for iCh = 1:nChannel
                 obj.derivedData(movNum).meanRef.slice(iSl).channel(iCh).img = ...
                     nanmean(movStruct.slice(iSl).channel(iCh).mov, 3);
             end
@@ -182,36 +205,45 @@ dpx = single(dpx);
 dpy = single(dpy);
 D_global = single(D_global);
 
+% Discard unrealistically large shifts before creating the function handle.
+% Whole-frame translation has already been corrected, so these values are
+% assumed to be artefacts and are set to zero.
+threshold = 10;
+isExtremeShift = abs(dpx)>threshold | abs(dpy)>threshold;
+if any(isExtremeShift(:))
+    dpx(isExtremeShift) = 0;
+    dpy(isExtremeShift) = 0;
+    fprintf(['%1.1f%% of shifts were greater than %1.1f pixels and ', ...
+        'were set to zero since they are probably artefactual.\n'], ...
+        mean(isExtremeShift(:))*100, threshold);
+end
+
 fn = @dispField;
-function D = dispField
-    % Get local displacement field:
-    lineShiftX = zeros(h, z, 'single');
-    lineShiftY = zeros(h, z, 'single');
-    
-    % Discard unrealistically large shifts (note that whole-frame
-    % translation has already been corrected). Large shifts are assumed to
-    % be artefacts and are completely ignored (set to zero):
-    threshold = 10;
-    isExtremeShift = abs(dpx)>threshold | abs(dpy)>threshold;
-    if any(isExtremeShift(:))
-       dpx(isExtremeShift) = 0;
-       dpy(isExtremeShift) = 0; 
-       fprintf('%1.1f%% of shifts were greater than %1.1f pixels and were set to zero since they are probably artefactual.\n', ...
-           mean(isExtremeShift(:))*100, threshold)
+function D = dispField(frameIndex)
+    % With no input, preserve the previous behavior and return all frames.
+    % With a frame index, return only the requested displacement field(s).
+    if nargin < 1 || isempty(frameIndex)
+        frameIndex = 1:z;
     end
-    
-    for f = 1:z
-        lineShiftX(:, f) = basisFunctions*dpx(:, f);
-        lineShiftY(:, f) = basisFunctions*dpy(:, f);
+
+    if any(~isfinite(frameIndex)) || any(frameIndex ~= floor(frameIndex)) || ...
+            any(frameIndex < 1) || any(frameIndex > z)
+        error('lucasKanade_plus_nonrigid:InvalidFrameIndex', ...
+            'Frame indices must be integers between 1 and %d.', z);
     end
-    dx = permute(repmat(permute(lineShiftX, [1, 3, 2]), [1, w, 1]), [1, 2, 4, 3]);
-    dy = permute(repmat(permute(lineShiftY, [1, 3, 2]), [1, w, 1]), [1, 2, 4, 3]);
-    
-    % At this point, D is of size h * w * 2 * nFrames:
+
+    frameIndex = frameIndex(:)';
+    lineShiftX = basisFunctions*dpx(:, frameIndex);
+    lineShiftY = basisFunctions*dpy(:, frameIndex);
+
+    dx = permute(repmat(permute(lineShiftX, [1, 3, 2]), ...
+        [1, w, 1]), [1, 2, 4, 3]);
+    dy = permute(repmat(permute(lineShiftY, [1, 3, 2]), ...
+        [1, w, 1]), [1, 2, 4, 3]);
+
+    % D is h-by-w-by-2-by-nRequestedFrames. For one requested frame,
+    % combineDisplacementFields returns an h-by-w-by-2 array.
     D = cat(3, dx, dy);
-    clear dx dy
-    
-    % Add global transformation:
     D = combineDisplacementFields(D, D_global);
 end
 end
