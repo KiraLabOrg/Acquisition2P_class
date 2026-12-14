@@ -13,6 +13,27 @@ function motionCorrect(obj,writeDir,movieOrder,motionCorrectionFunction,namingFu
 %   default naming function which is a local function of motionCorrect.
 %   All naming functions must take in the following arguments (in
 %   order): obj.acqName, nSlice, nChannel, movNum.
+%
+% Optional name-value pairs (append after namingFunction):
+%   'UseParallel'  logical scalar  Run outer movie loop with parfor.
+%                                  Requires a parallel pool to already
+%                                  exist (or MATLAB will start one).
+%                                  Default: false  (serial, same as before).
+%
+%   The reference movie (obj.motionRefMovNum) is always processed first so
+%   that obj.motionRefImage is populated before other workers start, both
+%   in serial and parallel modes.
+%
+%   Any remaining arguments are forwarded as before (e.g. ajp on Orchestra).
+
+%% Parse UseParallel from varargin, keeping legacy args intact
+useParallel        = false;
+remaining_varargin = varargin;
+k = find(cellfun(@(x) ischar(x) && strcmpi(x,'UseParallel'), remaining_varargin), 1);
+if ~isempty(k) && k < numel(remaining_varargin)
+    useParallel = logical(remaining_varargin{k+1});
+    remaining_varargin([k, k+1]) = [];
+end
 
 %% Error checking and input handling
 if ~exist('motionCorrectionFunction', 'var')
@@ -26,10 +47,8 @@ end
 if isempty(motionCorrectionFunction) && isempty(obj.motionCorrectionFunction)
     error('Function for correction not provided as argument or specified in acquisition object');
 elseif isempty(motionCorrectionFunction)
-    %If no argument but field present for object, use that function
     motionCorrectionFunction = obj.motionCorrectionFunction;
 else
-    %If using argument provided, assign to obj field
     obj.motionCorrectionFunction = motionCorrectionFunction;
 end
 
@@ -40,7 +59,7 @@ if isempty(obj.acqName)
     error('Acquisition Name Unspecified'),
 end
 
-if ~exist('writeDir', 'var') || isempty(writeDir) %Use Corrected in Default Directory if non specified
+if ~exist('writeDir', 'var') || isempty(writeDir)
     if isempty(obj.defaultDir)
         error('Default Directory unspecified'),
     else
@@ -60,113 +79,98 @@ if isempty(obj.motionRefMovNum)
     end
 end
 
-if ~isempty(varargin)
-    ajp = varargin{1};
+% Legacy Orchestra job-processor argument
+if ~isempty(remaining_varargin)
+    ajp = remaining_varargin{1};
 end
 
-%%%%%% LEGACY PART (commented out by SK 17/03/08) %%%%%% 
+%%%%%% LEGACY PART (commented out by SK 17/03/08) %%%%%%
 % Collecting movie info
 % [nSlices, nChannels] = collectMovieInfo(movNum);
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 
-%% Load movies and motion correct
-%Calculate Number of movies and arrange processing order so that
-%reference is first
-nMovies = length(obj.Movies);
+%% Build processing order
+nMovies   = length(obj.Movies);
+refMovNum = obj.motionRefMovNum;
+
 if isempty(obj.motionRefMovNum)
     obj.motionRefMovNum = floor(nMovies/2);
 end
 
 if ~exist('movieOrder','var') || isempty(movieOrder)
     movieOrder = 1:nMovies;
-    movieOrder([1 obj.motionRefMovNum]) = [obj.motionRefMovNum 1];
+    movieOrder([1 refMovNum]) = [refMovNum 1];
 end
 
-%Load movies one at a time in order, apply correction, and save as
-%split files (slice and channel)
-for movNum = movieOrder
-    
-    % check motion correction has been done already
-    if obj.motionCorrectionDone(movNum)
-        fprintf('\nSkipping motion correction:\n#%03d has been motion-corrected already\n',movNum)
+fprintf('[motionCorrect] Mode: %s  |  %d movies  |  reference: #%d\n', ...
+    iif(useParallel,'PARALLEL','serial'), numel(movieOrder), refMovNum);
+
+%% Allocate output collector
+perMovResults = cell(nMovies, 1);
+scanImageMetadata = [];
+
+%% ── Step A: Reference movie first (always serial) ───────────────────────────
+%
+% lucasKanade_plus_nonrigid writes obj.motionRefImage during 'identify'.
+% Other movies must align to that image, so the reference must be fully
+% processed — and its result merged back into obj — before any other worker
+% starts.  In serial mode this is guaranteed by movieOrder; in parallel mode
+% we enforce it explicitly here.
+
+if ~obj.motionCorrectionDone(refMovNum)
+    fprintf('\n[motionCorrect] Processing reference movie (#%d) first...\n', refMovNum);
+    perMovResults{refMovNum} = correctOneMovie( ...
+        obj, refMovNum, nMovies, writeDir, ...
+        namingFunction, motionCorrectionFunction, motionCorrectionFunctionName);
+    % Merge immediately so obj.motionRefImage is set before other workers start
+    [obj, scanImageMetadata] = mergeOneResult(obj, refMovNum, perMovResults{refMovNum}, scanImageMetadata);
+    if ~useParallel
+        % Serial checkpoint
+        if isunix; ajp.saveCurrentAcq; else; obj.save; end
+    end
+else
+    fprintf('\n[motionCorrect] Reference movie (#%d) already done — skipping.\n', refMovNum);
+end
+
+%% ── Step B: Remaining movies — parfor (numPar=0 gives serial for-loop) ──────
+% parfor requires consecutive integers as the loop variable, so we iterate
+% 1:nMovies and use a logical mask to skip movies that shouldn't run.
+remainingOrder = movieOrder(movieOrder ~= refMovNum);
+
+% Logical mask: true for movies that still need processing
+shouldProcess      = false(1, nMovies);
+shouldProcess(remainingOrder) = true;
+motionDoneSnapshot = obj.motionCorrectionDone;   % broadcast; ref result now baked in
+shouldProcess      = shouldProcess & ~motionDoneSnapshot;
+
+numPar = 0;
+if useParallel; numPar = Inf; end
+
+parfor (movNum = 1:nMovies, numPar) %#ok<PFBNS>
+    if ~shouldProcess(movNum)
         continue
     end
-    
-    fprintf('\nLoading Movie #%03.0f of #%03.0f\n',movNum,nMovies),
-    [mov, scanImageMetadata] = obj.readRaw(movNum,'single');
-    
-    if obj.binFactor > 1
-        mov = binSpatial(mov, obj.binFactor);
+    fprintf('\n[Movie %03d/%03d] Starting...\n', movNum, nMovies)
+    perMovResults{movNum} = correctOneMovie( ...
+        obj, movNum, nMovies, writeDir, ...
+        namingFunction, motionCorrectionFunction, motionCorrectionFunctionName);
+end
+
+%% ── Step C: Merge remaining results, checkpoint ─────────────────────────────
+for movNum = remainingOrder
+    if isempty(perMovResults{movNum})
+        continue   % was already done before this run
     end
-    
-    % Apply line shift:
-    fprintf('Line Shift Correcting Movie #%03.0f of #%03.0f\n', movNum, nMovies),
-    mov = correctLineShift(mov);
-    try
-        [movStruct, nSlices, nChannels] = parseScanimageTiff(mov, scanImageMetadata, movNum);
-    catch
-        error('parseScanimageTiff failed to parse metadata'),
-    end
-    clear mov
-    
-    % Find motion:
-    fprintf('Identifying Motion Correction for Movie #%03.0f of #%03.0f\n', movNum, nMovies),
-    obj.motionCorrectionFunction(obj, movStruct, scanImageMetadata, movNum, 'identify');
-    
-    % Apply motion correction and write separate file for each
-    % slice\channel:
-    fprintf('Applying Motion Correction for Movie #%03.0f of #%03.0f\n', movNum, nMovies),
-    
-    if strcmp(motionCorrectionFunctionName,'withinFile_fullFrame_fft')
-        [obj, movStruct] = obj.motionCorrectionFunction(obj, movStruct, scanImageMetadata, movNum, 'apply');
-    else
-        movStruct = obj.motionCorrectionFunction(obj, movStruct, scanImageMetadata, movNum, 'apply');
-    end
-    
-    for nSlice = 1:nSlices
-        for nChannel = 1:nChannels            
-            % Create movie fileName and save in acq object
-            movFileName = feval(namingFunction,obj.acqName, nSlice, nChannel, movNum);
-            obj.correctedMovies.slice(nSlice).channel(nChannel).fileName{movNum} = fullfile(writeDir,movFileName);
-            % Determine 3D-size of movie and store w/ fileNames
-            obj.correctedMovies.slice(nSlice).channel(nChannel).size(movNum,:) = ...
-                size(movStruct.slice(nSlice).channel(nChannel).mov);            
-            % Write corrected movie to disk
-            fprintf('Writing Movie #%03.0f of #%03.0f\n',movNum,nMovies),
-            
-            count = 0;
-            err_count = 0;
-            while count == err_count && count<10
-                count = count + 1;
-                try
-                    tiffWrite(movStruct.slice(nSlice).channel(nChannel).mov, movFileName, writeDir, 'int16');
-                catch
-                    % Sometimes, disk access fails due to intermittent
-                    % network problem. In that case, wait and re-try once:
-                    err_count = err_count + 1;
-                    fprintf('tiffWrite Error %d\n',err_count)
-                    pause(60);
-                    % tiffWrite(movStruct.slice(nSlice).channel(nChannel).mov, movFileName, writeDir, 'int16');
-                end
-            end
-        end
-    end
-    obj.motionCorrectionDone(movNum) = true;
-    % save after each file so that motion correction resumes from the interrupted file
-    if isunix
-        % save Acquisition Job Processor when running on Orchestra 
-        ajp.saveCurrentAcq;
-    else
-        obj.save;
+    [obj, scanImageMetadata] = mergeOneResult(obj, movNum, perMovResults{movNum}, scanImageMetadata);
+    if ~useParallel
+        if isunix; ajp.saveCurrentAcq; else; obj.save; end
     end
 end
 
+%% Finalise
 if all(obj.motionCorrectionDone)
-    % Store SI metadata in acq object
     obj.metaDataSI = scanImageMetadata;
 
-    %Assign acquisition to a variable with its own name, and write to same
-    %directory. Need to ensure that it is a valid variable name:
     if verLessThan('matlab', 'R2014a')
         acqVarName = genvarname(obj.acqName);
         eval([acqVarName ' = obj;'])
@@ -176,14 +180,96 @@ if all(obj.motionCorrectionDone)
     end
 
     save(fullfile(obj.defaultDir, acqVarName), acqVarName)
-
     display('Motion Correction Completed!')
+end
+end
 
+%% ── Local helpers ────────────────────────────────────────────────────────────
+
+function result = correctOneMovie(obj, movNum, nMovies, writeDir, ...
+        namingFunction, motionCorrectionFunction, motionCorrectionFunctionName)
+%correctOneMovie  Process one raw movie: shift-correct, MC, write TIFFs.
+%   Returns a plain struct so parfor can collect it as a sliced output.
+
+fprintf('Loading Movie #%03.0f of #%03.0f\n', movNum, nMovies)
+[mov, scanImageMetadata] = obj.readRaw(movNum, 'single');
+
+if obj.binFactor > 1
+    mov = binSpatial(mov, obj.binFactor);
 end
+
+fprintf('Line Shift Correcting Movie #%03.0f of #%03.0f\n', movNum, nMovies)
+mov = correctLineShift(mov);
+try
+    [movStruct, nSlices, nChannels] = parseScanimageTiff(mov, scanImageMetadata, movNum);
+catch
+    error('parseScanimageTiff failed to parse metadata for movie %d', movNum)
 end
+clear mov
+
+fprintf('Identifying Motion Correction for Movie #%03.0f of #%03.0f\n', movNum, nMovies)
+motionCorrectionFunction(obj, movStruct, scanImageMetadata, movNum, 'identify');
+
+fprintf('Applying Motion Correction for Movie #%03.0f of #%03.0f\n', movNum, nMovies)
+if strcmp(motionCorrectionFunctionName, 'withinFile_fullFrame_fft')
+    [~, movStruct] = motionCorrectionFunction(obj, movStruct, scanImageMetadata, movNum, 'apply');
+else
+    movStruct = motionCorrectionFunction(obj, movStruct, scanImageMetadata, movNum, 'apply');
+end
+
+fnCell = cell(nSlices, nChannels);
+szCell = cell(nSlices, nChannels);
+for nSlice = 1:nSlices
+    for nChannel = 1:nChannels
+        movFileName = feval(namingFunction, obj.acqName, nSlice, nChannel, movNum);
+        fnCell{nSlice, nChannel} = fullfile(writeDir, movFileName);
+        szCell{nSlice, nChannel} = size(movStruct.slice(nSlice).channel(nChannel).mov);
+
+        fprintf('Writing Movie #%03.0f of #%03.0f\n', movNum, nMovies)
+        count     = 0;
+        err_count = 0;
+        while count == err_count && count < 10
+            count = count + 1;
+            try
+                tiffWrite(movStruct.slice(nSlice).channel(nChannel).mov, movFileName, writeDir, 'int16');
+            catch
+                err_count = err_count + 1;
+                fprintf('tiffWrite Error %d\n', err_count)
+                pause(60);
+            end
+        end
+    end
+end
+
+result.fileNames = fnCell;
+result.sizes     = szCell;
+result.nSlices   = nSlices;
+result.nChannels = nChannels;
+result.meta      = scanImageMetadata;
+end
+
+
+function [obj, scanImageMetadata] = mergeOneResult(obj, movNum, r, scanImageMetadata)
+%mergeOneResult  Write one correctOneMovie result back into obj.
+for nSlice = 1:r.nSlices
+    for nChannel = 1:r.nChannels
+        obj.correctedMovies.slice(nSlice).channel(nChannel).fileName{movNum} = ...
+            r.fileNames{nSlice, nChannel};
+        obj.correctedMovies.slice(nSlice).channel(nChannel).size(movNum,:) = ...
+            r.sizes{nSlice, nChannel};
+    end
+end
+obj.motionCorrectionDone(movNum) = true;
+scanImageMetadata = r.meta;
+end
+
+
+function out = iif(cond, a, b)
+if cond; out = a; else; out = b; end
+end
+
 
 function movFileName = defaultNamingFunction(acqName, nSlice, nChannel, movNum)
-
-movFileName = sprintf('%s_Slice%02.0f_Channel%02.0f_File%03.0f.tif',...
+movFileName = sprintf('%s_Slice%02.0f_Channel%02.0f_File%03.0f.tif', ...
     acqName, nSlice, nChannel, movNum);
 end
