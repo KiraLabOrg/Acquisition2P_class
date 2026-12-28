@@ -41,7 +41,8 @@ if isempty(obj.acqName)
     end
 end
 
-tokens = regexp(obj.defaultDir, '([A-Za-z]+)0*(\d+)[\\/](\d{6})[\\/]?$', 'tokens', 'once');
+% Allow an optional session subfolder after the date (e.g. \passive\)
+tokens = regexp(obj.defaultDir, '([A-Za-z]+)0*(\d+)[\\/](\d{6})(?:[\\/][^\\/]*)?[\\/]?$', 'tokens', 'once');
 
 if isempty(tokens)
     error('Could not extract initials, mouse number, and recording date from obj.defaultDir.');
